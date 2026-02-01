@@ -592,3 +592,177 @@ func BenchmarkAbsPath_Relative_Long(b *testing.B) {
 		}
 	}
 }
+
+// TestIsReservedName tests detection of Windows reserved device names
+func TestIsReservedName(t *testing.T) {
+	tests := []struct {
+		name     string
+		reserved bool
+	}{
+		// Reserved names
+		{"CON", true},
+		{"con", true},
+		{"PRN", true},
+		{"prn", true},
+		{"AUX", true},
+		{"aux", true},
+		{"NUL", true},
+		{"nul", true},
+		{"COM1", true},
+		{"com1", true},
+		{"COM9", true},
+		{"LPT1", true},
+		{"lpt1", true},
+		{"LPT9", true},
+		{"CONIN$", true},
+		{"conin$", true},
+		{"CONOUT$", true},
+		{"conout$", true},
+		// Reserved names with extensions
+		{"CON.txt", true},
+		{"com1.dat", true},
+		{"lpt1.log", true},
+		// Reserved names with trailing spaces
+		{"CON ", true},
+		{"COM1 ", true},
+		// Reserved names with colons
+		{"CON:", true},
+		{"COM1:", true},
+		// Not reserved
+		{"CONX", false},
+		{"COM0", false},
+		{"COM10", false},
+		{"LPT0", false},
+		{"LPT10", false},
+		{"CONE", false},
+		{"file.txt", false},
+		{"normal", false},
+		{"test", false},
+		{"", false},
+	}
+
+	for _, tt := range tests {
+		got := isReservedName(tt.name)
+		if got != tt.reserved {
+			t.Errorf("isReservedName(%q) = %v, want %v", tt.name, got, tt.reserved)
+		}
+	}
+}
+
+// TestSafePath tests path validation
+func TestSafePath(t *testing.T) {
+	temp := tempDir(t)
+	defer os.RemoveAll(temp)
+
+	tests := []struct {
+		path      string
+		shouldErr bool
+		desc      string
+	}{
+		// Empty path should error
+		{"", true, "empty path"},
+		// Normal paths should be OK
+		{temp, false, "normal temp path"},
+		{filepath.Join(temp, "test.txt"), false, "normal file path"},
+		{filepath.Join(temp, "subdir", "file.txt"), false, "nested file path"},
+		// Reserved device names should error
+		{filepath.Join(temp, "CON"), true, "CON device"},
+		{filepath.Join(temp, "com1"), true, "COM1 device"},
+		{filepath.Join(temp, "LPT1"), true, "LPT1 device"},
+		{filepath.Join(temp, "aux"), true, "AUX device"},
+		{filepath.Join(temp, "nul"), true, "NUL device"},
+		{filepath.Join(temp, "prn"), true, "PRN device"},
+		{filepath.Join(temp, "CONIN$"), true, "CONIN$ device"},
+		{filepath.Join(temp, "CONOUT$"), true, "CONOUT$ device"},
+		// Reserved names in subdirectories
+		{filepath.Join(temp, "subdir", "CON"), true, "CON in subdir"},
+		{filepath.Join(temp, "subdir", "COM1"), true, "COM1 in subdir"},
+		// Reserved names with extensions
+		{filepath.Join(temp, "CON.txt"), true, "CON with extension"},
+		{filepath.Join(temp, "COM1.log"), true, "COM1 with extension"},
+	}
+
+	for _, tt := range tests {
+		err := safePath(tt.path)
+		if tt.shouldErr && err == nil {
+			t.Errorf("safePath(%q) [%s]: expected error, got nil", tt.path, tt.desc)
+		}
+		if !tt.shouldErr && err != nil {
+			t.Errorf("safePath(%q) [%s]: unexpected error: %v", tt.path, tt.desc, err)
+		}
+	}
+}
+
+// TestOpenReservedName tests that opening reserved device names is blocked
+func TestOpenReservedName(t *testing.T) {
+	reservedNames := []string{
+		"CON", "con",
+		"PRN", "prn",
+		"AUX", "aux",
+		"NUL", "nul",
+		"COM1", "com1",
+		"COM9",
+		"LPT1", "lpt1",
+		"LPT9",
+		"CONIN$", "conin$",
+		"CONOUT$", "conout$",
+	}
+
+	temp := tempDir(t)
+	defer os.RemoveAll(temp)
+
+	for _, name := range reservedNames {
+		path := filepath.Join(temp, name)
+
+		// Test Open
+		f, err := Open(path)
+		if err == nil {
+			f.Close()
+			t.Errorf("Open(%q): expected error for reserved device name, got nil", path)
+		}
+
+		// Test Create
+		f, err = Create(path)
+		if err == nil {
+			f.Close()
+			t.Errorf("Create(%q): expected error for reserved device name, got nil", path)
+		}
+
+		// Test OpenFile
+		f, err = OpenFile(path, os.O_RDONLY, 0666)
+		if err == nil {
+			f.Close()
+			t.Errorf("OpenFile(%q): expected error for reserved device name, got nil", path)
+		}
+	}
+}
+
+// TestEmptyPath tests that empty paths are rejected
+func TestEmptyPath(t *testing.T) {
+	// Test winPath rejects empty paths
+	_, err := winPath("")
+	if err == nil {
+		t.Error("winPath(\"\"): expected error for empty path, got nil")
+	}
+
+	// Test various operations with empty paths
+	operations := []struct {
+		name string
+		fn   func() error
+	}{
+		{"Open", func() error { _, err := Open(""); return err }},
+		{"Create", func() error { _, err := Create(""); return err }},
+		{"Stat", func() error { _, err := Stat(""); return err }},
+		{"Lstat", func() error { _, err := Lstat(""); return err }},
+		{"Mkdir", func() error { return Mkdir("", 0755) }},
+		{"Remove", func() error { return Remove("") }},
+		{"Chmod", func() error { return Chmod("", 0755) }},
+	}
+
+	for _, op := range operations {
+		err := op.fn()
+		if err == nil {
+			t.Errorf("%s with empty path: expected error, got nil", op.name)
+		}
+	}
+}
