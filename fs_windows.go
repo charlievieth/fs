@@ -8,6 +8,7 @@
 package fs
 
 import (
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -19,13 +20,69 @@ import (
 
 // https://msdn.microsoft.com/en-us/library/windows/desktop/aa365247(v=vs.85).aspx#maxpath
 //
-//   When using an API to create a directory, the specified path cannot be so
-//   long that you cannot append an 8.3 file name (that is, the directory name
-//   cannot exceed MAX_PATH minus 12).
+//	When using an API to create a directory, the specified path cannot be so
+//	long that you cannot append an 8.3 file name (that is, the directory name
+//	cannot exceed MAX_PATH minus 12).
 //
-//   MAX_PATH = 260
-//
+//	MAX_PATH = 260
 const MAX_PATH = 248 // 260 - 12
+
+// isReservedName reports whether a name is a Windows reserved device name.
+// It does not detect names with an extension, which are also reserved on some Windows versions.
+//
+// For details, search for PRN in
+// https://docs.microsoft.com/en-us/windows/desktop/fileio/naming-a-file.
+func isReservedName(name string) bool {
+	// Device names can have arbitrary trailing characters following a dot or colon.
+	base := name
+	for i := 0; i < len(base); i++ {
+		switch base[i] {
+		case ':', '.':
+			base = base[:i]
+		}
+	}
+	// Trailing spaces in the last path element are ignored.
+	base = strings.TrimRight(base, " ")
+
+	if len(base) == 3 {
+		switch strings.ToUpper(base) {
+		case "CON", "PRN", "AUX", "NUL":
+			return true
+		}
+	}
+	if len(base) == 4 {
+		switch strings.ToUpper(base[:3]) {
+		case "COM", "LPT":
+			if base[3] >= '1' && base[3] <= '9' {
+				return true
+			}
+		}
+	}
+	// Passing CONIN$ or CONOUT$ to CreateFile opens a console handle.
+	// https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilea#consoles
+	//
+	// While CONIN$ and CONOUT$ aren't documented as being files,
+	// they behave the same as CON. For example, ./CONIN$ also opens the console input.
+	if len(base) == 6 && strings.EqualFold(base, "CONIN$") {
+		return true
+	}
+	if len(base) == 7 && strings.EqualFold(base, "CONOUT$") {
+		return true
+	}
+	return false
+}
+
+// containsAny reports whether string s contains any of the characters in chars.
+func containsAny(s, chars string) bool {
+	for i := 0; i < len(s); i++ {
+		for j := 0; j < len(chars); j++ {
+			if s[i] == chars[j] {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 func absPath(path string) (string, error) {
 	if filepath.IsAbs(path) {
@@ -34,18 +91,56 @@ func absPath(path string) (string, error) {
 	return filepath.Abs(filepath.Clean(path))
 }
 
+// safePath validates that a path is safe to use on Windows.
+// It checks for reserved device names and other potentially dangerous patterns.
+func safePath(path string) error {
+	if path == "" {
+		return errors.New("invalid path: empty path")
+	}
+
+	// Check each path component for reserved names
+	vol := filepath.VolumeName(path)
+	pathWithoutVol := path[len(vol):]
+
+	// Split by both / and \ to handle mixed separators
+	parts := strings.FieldsFunc(pathWithoutVol, func(r rune) bool {
+		return r == '/' || r == '\\'
+	})
+
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		if isReservedName(part) {
+			return &os.PathError{Op: "open", Path: path, Err: syscall.EINVAL}
+		}
+	}
+
+	return nil
+}
+
 func winPath(path string) (string, error) {
-	if len(path) == 0 || (len(path) >= 2 && path[:2] == `\\`) {
+	if len(path) == 0 {
+		return "", errors.New("invalid path: empty path")
+	}
+	if len(path) >= 2 && path[:2] == `\\` {
+		// UNC paths
+		if err := safePath(path); err != nil {
+			return "", err
+		}
 		return path, nil
 	}
 	p, err := absPath(path)
 	if err != nil {
 		return "", err
 	}
+	if err := safePath(p); err != nil {
+		return "", err
+	}
 	if len(p) >= MAX_PATH {
 		return `\\?\` + strings.TrimRightFunc(p, unicode.IsSpace), nil
 	}
-	return path, nil
+	return p, nil
 }
 
 func newPathError(op, path string, err error) error {
@@ -184,7 +279,7 @@ func removeall(name string) error {
 		return err
 	}
 
-	// Remove contents & return first error.
+	// Remove contents & return the first error.
 	err = nil
 	for {
 		names, err1 := fd.Readdirnames(100)
@@ -206,7 +301,7 @@ func removeall(name string) error {
 		}
 	}
 
-	// Close directory, because windows won't remove opened directory.
+	// Close the directory, because windows won't remove the opened directory.
 	fd.Close()
 
 	// Remove directory.
