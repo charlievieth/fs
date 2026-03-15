@@ -1,3 +1,3 @@
 module github.com/charlievieth/fs
 
-go 1.18
+go 1.26
